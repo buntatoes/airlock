@@ -1,0 +1,10 @@
+build/
+bin/airlock
+bin/airlock.exe
+*.cmi
+*.cmx
+*.cmo
+*.o
+*.obj
+*.a
+*.lib
