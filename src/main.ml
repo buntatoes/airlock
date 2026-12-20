@@ -1,7 +1,7 @@
 open Types
 
 type cli_opts = {
-  policy : policy option;
+  policy_name : string option;
   jobs : int;
   format : output_format;
   strict : bool option;
@@ -28,7 +28,7 @@ let usage_text =
     \  airlock install-hook <repo-dir>\n\
     \  airlock self-test\n\n\
      Options:\n\
-    \  --policy <global|permissive|cleanroom>  Policy profile (default: global)\n\
+    \  --policy <name>                         Built-in (global|permissive|cleanroom) or [profiles.<name>]\n\
     \  --config <path>                         Config TOML file (or AIRLOCK_CONFIG)\n\
     \  --no-config                             Ignore auto-discovered config files\n\
     \  --disable-rule <RULE-ID>                Disable a rule (repeatable)\n\
@@ -52,7 +52,7 @@ let split_eq arg =
         Some (String.sub arg (idx + 1) (String.length arg - idx - 1)) )
 
 let parse_opts args : (cli_opts, string) result =
-  let policy = ref None in
+  let policy_name = ref None in
   let jobs = ref (Policy.default_domains ()) in
   let format = ref Text in
   let strict = ref None in
@@ -69,7 +69,7 @@ let parse_opts args : (cli_opts, string) result =
     | [] ->
         Ok
           {
-            policy = !policy;
+            policy_name = !policy_name;
             jobs = !jobs;
             format = !format;
             strict = !strict;
@@ -106,17 +106,13 @@ let parse_opts args : (cli_opts, string) result =
         | "--policy" -> (
             match take_val () with
             | Error e -> Error e
-            | Ok (v, tl) -> (
-                match policy_of_string v with
-                | Some p ->
-                    policy := Some p;
-                    loop tl
-                | None ->
-                    Error
-                      (Printf.sprintf
-                         "Unknown policy '%s' (expected global, permissive, or \
-                          cleanroom)"
-                         v)))
+            | Ok (v, tl) ->
+                let name = String.trim v in
+                if name = "" then
+                  Error "Empty value for --policy"
+                else (
+                  policy_name := Some name;
+                  loop tl))
         | "--config" -> (
             match take_val () with
             | Error e -> Error e
@@ -220,23 +216,43 @@ let resolve_effective_config ~opts ?repo_root () =
   with
   | Error e -> Error e
   | Ok base ->
-      let cli_overlay =
-        {
-          Config.default with
-          policy = opts.policy;
-          strict = opts.strict;
-          disable_rules = opts.disable_rules;
-          enable_rules = opts.enable_rules;
-          ignore_paths = opts.ignore_paths;
-          allow_email_domains = opts.allow_email_domains;
-          forbidden_terms = opts.forbid_terms;
-          forbidden_files = opts.forbid_files;
-        }
+      let profile_res =
+        match opts.policy_name with
+        | None -> Ok (base, None)
+        | Some raw -> (
+            match policy_of_string raw with
+            | Some p -> Ok (base, Some p)
+            | None -> (
+                match Config.find_profile base raw with
+                | Some prof -> Ok (Config.merge base prof, prof.policy)
+                | None ->
+                    Error
+                      (Printf.sprintf
+                         "Unknown policy '%s' (expected global, permissive, \
+                          cleanroom, or a configured [profiles.%s])"
+                         raw
+                         (String.lowercase_ascii (String.trim raw)))))
       in
-      let cfg = Config.merge base cli_overlay in
-      let eff_policy = Option.value cfg.policy ~default:Global in
-      let eff_strict = Option.value cfg.strict ~default:false in
-      Ok (cfg, eff_policy, eff_strict)
+      match profile_res with
+      | Error e -> Error e
+      | Ok (merged_base, chosen_policy) ->
+          let cli_overlay =
+            {
+              Config.default with
+              policy = chosen_policy;
+              strict = opts.strict;
+              disable_rules = opts.disable_rules;
+              enable_rules = opts.enable_rules;
+              ignore_paths = opts.ignore_paths;
+              allow_email_domains = opts.allow_email_domains;
+              forbidden_terms = opts.forbid_terms;
+              forbidden_files = opts.forbid_files;
+            }
+          in
+          let cfg = Config.merge merged_base cli_overlay in
+          let eff_policy = Option.value cfg.policy ~default:Global in
+          let eff_strict = Option.value cfg.strict ~default:false in
+          Ok (cfg, eff_policy, eff_strict)
 
 let repo_root_for_target target =
   if Sys.file_exists target && Sys.is_directory target then Some target
@@ -318,7 +334,12 @@ let () =
           if opts.positionals = [] then
             fail_cli "artifact requires at least one file path"
           else
-            (match resolve_effective_config ~opts () with
+            let repo_root =
+              match opts.positionals with
+              | [ t ] -> repo_root_for_target t
+              | _ -> None
+            in
+            (match resolve_effective_config ~opts ?repo_root () with
             | Error e -> fail_cli e
             | Ok (config, policy, strict) -> (
                 match

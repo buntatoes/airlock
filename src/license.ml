@@ -61,11 +61,18 @@ let detect_license_from_text text : license_id =
     else Bsd_2_Clause
   else if
     has "permission to use, copy, modify, and/or distribute this software"
-    && has "isc"
-  then Isc
+    && has "for any purpose with or without fee is hereby granted"
+    && (not (has "appear in all copies"))
+  then Zero_bsd
+  else if has "bsd zero clause" || has "0bsd" then Zero_bsd
   else if
     has "permission to use, copy, modify, and/or distribute this software"
   then Isc
+  else if
+    has "cc0 1.0 universal"
+    || has "creative commons legal code" && has "cc0"
+    || has "creativecommons.org/publicdomain/zero/1.0"
+  then Cc0_1_0
   else if
     has "this software is provided 'as-is'"
     && has "altered source versions must be plainly marked"
@@ -160,6 +167,9 @@ let parse_license_label raw : license_id list =
     else if s = "mit" || starts_with ~prefix:"mit " s || has " mit" then
       Some Mit
     else if s = "isc" || starts_with ~prefix:"isc " s then Some Isc
+    else if s = "0bsd" || has "zero-clause" || has "zero clause" || has "bsd-0" then
+      Some Zero_bsd
+    else if has "cc0" then Some Cc0_1_0
     else if has "zlib" then Some Zlib
     else if has "unlicense" then Some Unlicense
     else if has "osl" && has "2.1" then Some Osl_2_1
@@ -266,6 +276,18 @@ let extract_html_attr tag attr_name =
           | Some vend -> Some (String.sub tag (vstart + 1) (vend - vstart - 1))
         else None
 
+let decode_local_license_badge_slug url =
+  let base = String.lowercase_ascii (Platform.posix_basename url) in
+  let no_q =
+    match String.index_opt base '?' with
+    | Some q -> String.sub base 0 q
+    | None -> base
+  in
+  if starts_with ~prefix:"license-" no_q && ends_with ~suffix:".svg" no_q then
+    let slen = String.length no_q - 8 - 4 in
+    if slen > 0 then Some (String.sub no_q 8 slen) else None
+  else None
+
 let parse_readme_badges readme_text =
   let readme_text =
     Platform.normalize_newlines (Platform.strip_utf8_bom readme_text)
@@ -275,16 +297,21 @@ let parse_readme_badges readme_text =
   let add_candidate ~alt ~url =
     let lower_alt = String.lowercase_ascii alt in
     let lower_url = String.lowercase_ascii url in
+    let local_slug = decode_local_license_badge_slug url in
     let is_lic_badge =
       contains_sub ~needle:"license" lower_alt
       || contains_sub ~needle:"/badge/license" lower_url
       || contains_sub ~needle:"/github/license/" lower_url
+      || local_slug <> None
     in
     if is_lic_badge then (
       let from_url =
         match decode_shields_badge_value url with
         | Some msg -> parse_license_label msg
-        | None -> []
+        | None -> (
+            match local_slug with
+            | Some slug -> parse_license_label slug
+            | None -> [])
       in
       let from_alt = parse_license_label alt in
       let chosen = if from_url <> [] then from_url else from_alt in

@@ -1289,6 +1289,179 @@ let test_config_and_custom_rules () =
             "no_config returns default config"
       | Error e -> assert_true "cfg_no_config" false e)
 
+let test_llvm_exception_profiles_licenses_and_checksums () =
+  (* 1. Apache-2.0 LLVM Exception block passes LIC-PERM-001, while standalone GPLv2 still fails *)
+  let notices =
+    "---- LLVM Exceptions to the Apache 2.0 License ----\n\
+     In addition, if you combine or link compiled forms of this Software with\n\
+     software that is licensed under the GPLv2 (\"Combined Software\") and if a\n\
+     court of competent jurisdiction determines that Section 3 conflicts with\n\
+     the conditions of the GPLv2, you may exclude such Section.\n\
+     ==============================================================================\n\
+     Separate component under GPLv2 license.\n"
+  in
+  let fs_exc =
+    Rules.scan_text ~policy:Permissive ~ignores:Policy.empty_ignore
+      ~rel_path:"THIRD_PARTY_NOTICES.txt" ~display_path:"THIRD_PARTY_NOTICES.txt"
+      notices
+  in
+  assert_true "lic_perm_llvm_exc_allows_block_flags_outside"
+    (List.length fs_exc = 1
+    && (List.hd fs_exc).rule_id = "LIC-PERM-001"
+    && (List.hd fs_exc).location.line = Some 7)
+    "LLVM Exception allows GPLv2 inside block and still flags line 7 outside";
+  (* 2. Single-line SPDX Apache-2.0 WITH LLVM-exception *)
+  let spdx_line =
+    "SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (GPLv2 compatible)"
+  in
+  assert_true "lic_perm_spdx_llvm_exc"
+    (Rules.scan_line ~policy:Permissive ~ignores:Policy.empty_ignore
+       ~rel_path:"LICENSE" ~display_path:"LICENSE" ~line_no:1 spdx_line
+    = [])
+    "SPDX Apache-2.0 WITH LLVM-exception does not false-positive";
+  (* 3. Wrapped 2-line non-permissive license phrases in LICENSE/NOTICE *)
+  let wrapped =
+    lit [ "Licensed under Business Sou"; "\nrce License 1.1\n" ]
+  in
+  assert_true "lic_perm_wrapped_multiline"
+    (has_rule "LIC-PERM-001"
+       (Rules.scan_text ~policy:Permissive ~ignores:Policy.empty_ignore
+          ~rel_path:"NOTICE.txt" ~display_path:"NOTICE.txt" wrapped))
+    "wrapped two-line BSL phrase detected in NOTICE.txt";
+  let wrapped_word =
+    lit [ "Licensed under Business Source\n"; "License 1.1\n" ]
+  in
+  assert_true "lic_perm_wrapped_word_boundary"
+    (has_rule "LIC-PERM-001"
+       (Rules.scan_text ~policy:Permissive ~ignores:Policy.empty_ignore
+          ~rel_path:"NOTICE.txt" ~display_path:"NOTICE.txt" wrapped_word))
+    "word-boundary wrapped BSL phrase detected in NOTICE.txt";
+  (* 4. Named profiles in TOML *)
+  let prof_toml =
+    "[profiles.custom_clean]\n\
+     policy = \"cleanroom\"\n\
+     strict = true\n\
+     forbidden_terms = [\"custom_ban\"]\n"
+  in
+  (match Config.parse_toml prof_toml with
+  | Error e -> assert_true "cfg_profile_parse" false e
+  | Ok parsed -> (
+      match Config.find_profile parsed "custom_clean" with
+      | None -> assert_true "cfg_profile_found" false "profile missing"
+      | Some p ->
+          assert_true "cfg_profile_values"
+            (p.policy = Some Cleanroom
+            && p.strict = Some true
+            && List.mem "custom_ban" p.forbidden_terms)
+            "named profile parsed cleanly"));
+  assert_true "cfg_profile_builtin_conflict"
+    (match Config.parse_toml "[profiles.global]\nstrict = true\n" with
+    | Error _ -> true
+    | Ok _ -> false)
+    "profile conflicting with built-in policy name is rejected";
+  (* 5. 0BSD, CC0-1.0, and local SVG license badge *)
+  let tmp = Artifact.make_temp_dir () in
+  Fun.protect
+    ~finally:(fun () -> Artifact.rm_rf tmp)
+    (fun () ->
+      let rz = Filename.concat tmp "r_0bsd" in
+      Unix.mkdir rz 0o700;
+      write_text (Filename.concat rz "LICENSE")
+        "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.\n";
+      write_text (Filename.concat rz "README.md")
+        "# Demo\n![License](assets/badges/license-0bsd.svg)\n";
+      let rep_z = License.audit_repo ~policy:Permissive rz in
+      assert_true "lic_0bsd_and_local_svg"
+        (rep_z.detected_license = Some Zero_bsd && rep_z.findings = [])
+        "0BSD license and local license-0bsd.svg badge match";
+      let rc = Filename.concat tmp "r_cc0" in
+      Unix.mkdir rc 0o700;
+      write_text (Filename.concat rc "LICENSE")
+        "CC0 1.0 Universal\nPublic Domain Dedication\n";
+      write_text (Filename.concat rc "README.md")
+        "# Demo\n![License: CC0-1.0](https://img.shields.io/badge/License-CC0--1.0-white.svg)\n";
+      let rep_c = License.audit_repo ~policy:Permissive rc in
+      assert_true "lic_cc0_match"
+        (rep_c.detected_license = Some Cc0_1_0 && rep_c.findings = [])
+        "CC0-1.0 license and badge match";
+      (* 6. Link target escape, size limit, .tar.zst/.whl detection, and checksum checks *)
+      assert_true "link_escape_abs"
+        (Artifact.link_target_escapes_root ~entry_path:"pkg/bin/tool"
+           ~target:"/etc/passwd")
+        "absolute symlink target flagged";
+      assert_true "link_escape_rel"
+        (Artifact.link_target_escapes_root ~entry_path:"pkg/a"
+           ~target:"../../outside")
+        "escaping relative symlink target flagged";
+      assert_true "link_safe_rel"
+        (not
+           (Artifact.link_target_escapes_root ~entry_path:"pkg/bin/tool"
+              ~target:"../lib/helper.so"))
+        "in-root relative symlink target allowed";
+      let tar_v =
+        "lrwxrwxrwx 0/0 0 2026-01-01 00:00 pkg/bad -> ../../etc/passwd\n\
+         hrw-r--r-- 0/0 0 2026-01-01 00:00 pkg/hl link to /tmp/other\n"
+      in
+      let parsed_links = Artifact.parse_tar_verbose_links tar_v in
+      assert_true "tar_verbose_links_parsed"
+        (List.length parsed_links = 2
+        && List.for_all
+             (fun (ep, tgt) ->
+               Artifact.link_target_escapes_root ~entry_path:ep ~target:tgt)
+             parsed_links)
+        "tar -tv symlink and hardlink escapes detected";
+      assert_true "detect_zst_and_whl"
+        (Artifact.detect_kind ~path:"a.tar.zst" Bytes.empty
+         = Artifact.Archive_tar_zst
+        && Artifact.detect_kind ~path:"pkg-1.0.whl" Bytes.empty
+           = Artifact.Archive_zip)
+        "detects .tar.zst and .whl extensions";
+      let big_f = Filename.concat tmp "small.bin" in
+      write_text big_f "0123456789";
+      assert_true "read_limited_rejects_oversize"
+        (Artifact.read_file_bytes_limited ~max_bytes:4 big_f = Error 10)
+        "read_file_bytes_limited rejects files over max_bytes";
+      let payload_f = Filename.concat tmp "pkg.bin" in
+      write_text payload_f "hello";
+      let bad_csum_f = Filename.concat tmp "SHA256SUMS.txt" in
+      let bad_csum =
+        "0000000000000000000000000000000000000000000000000000000000000000  pkg.bin\r\n\
+         0000000000000000000000000000000000000000000000000000000000000000 pkg.bin\n"
+      in
+      let cfs =
+        Artifact.verify_checksum_content ~display_path:bad_csum_f
+          ~file_path:bad_csum_f ~content:bad_csum
+      in
+      assert_true "checksum_flags_crlf_single_space_mismatch"
+        (List.exists
+           (fun f ->
+             f.severity = Sev_warning && contains_sub ~needle:"CRLF" f.message)
+           cfs
+        && List.exists
+             (fun f ->
+               f.severity = Sev_warning
+               && contains_sub ~needle:"standard" f.message)
+             cfs
+        && (match Artifact.compute_file_sha256 payload_f with
+           | None -> true
+           | Some _ ->
+               List.exists
+                 (fun f ->
+                   f.severity = Sev_error
+                   && contains_sub ~needle:"mismatch" f.message)
+                 cfs))
+        "checksum check flags CRLF, single-space separator, and hash mismatch";
+      match Artifact.compute_file_sha256 payload_f with
+      | None -> ()
+      | Some h ->
+          let ok_csum = Printf.sprintf "%s  pkg.bin\n" h in
+          let ok_fs =
+            Artifact.verify_checksum_content ~display_path:bad_csum_f
+              ~file_path:bad_csum_f ~content:ok_csum
+          in
+          assert_true "checksum_clean_lf_passes" (ok_fs = [])
+            "clean LF double-space SHA256SUMS passes")
+
 let run_all () =
   passed := 0;
   failed := 0;
@@ -1309,6 +1482,8 @@ let run_all () =
       ("git_staged_commit_msg_hooks", test_git_staged_and_hooks);
       ("domain_parallel_and_render", test_domain_parallel_and_render);
       ("cross_platform", test_cross_platform);
+      ( "llvm_exc_profiles_licenses_checksums",
+        test_llvm_exception_profiles_licenses_and_checksums );
     ]
   in
   List.iter

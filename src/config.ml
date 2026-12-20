@@ -15,6 +15,7 @@ type t = {
   cleanroom_headers : string list;
   cleanroom_markers : string list;
   extra_manifest_files : string list;
+  profiles : (string * t) list;
 }
 
 let default : t =
@@ -33,6 +34,7 @@ let default : t =
     cleanroom_headers = [];
     cleanroom_markers = [];
     extra_manifest_files = [];
+    profiles = [];
   }
 
 let dedup_list xs =
@@ -44,7 +46,19 @@ let dedup_list xs =
   in
   go [] [] xs
 
-let merge (base : t) (overlay : t) : t =
+let rec merge (base : t) (overlay : t) : t =
+  let merge_profiles bp op =
+    let tbl = ref [] in
+    List.iter (fun (k, v) -> tbl := (k, v) :: !tbl) bp;
+    List.iter
+      (fun (k, v) ->
+        match List.assoc_opt k !tbl with
+        | None -> tbl := (k, v) :: !tbl
+        | Some old ->
+            tbl := (k, merge old v) :: List.remove_assoc k !tbl)
+      op;
+    List.rev !tbl
+  in
   {
     policy =
       (match overlay.policy with
@@ -74,7 +88,12 @@ let merge (base : t) (overlay : t) : t =
       dedup_list (base.cleanroom_markers @ overlay.cleanroom_markers);
     extra_manifest_files =
       dedup_list (base.extra_manifest_files @ overlay.extra_manifest_files);
+    profiles = merge_profiles base.profiles overlay.profiles;
   }
+
+let find_profile cfg name =
+  let key = String.lowercase_ascii (String.trim name) in
+  List.assoc_opt key cfg.profiles
 
 let normalize_rule_id s = String.uppercase_ascii (String.trim s)
 let normalize_domain s = String.lowercase_ascii (String.trim s)
@@ -277,7 +296,29 @@ let apply_string_list_key cfg key values =
 let parse_toml content : (t, string) result =
   let s = Platform.normalize_newlines (Platform.strip_utf8_bom content) in
   let len = String.length s in
-  let rec loop (cfg : t) pos =
+  let get_target (cfg : t) active_profile =
+    match active_profile with
+    | None -> cfg
+    | Some pname ->
+        Option.value (List.assoc_opt pname cfg.profiles) ~default:default
+  in
+  let set_target (cfg : t) active_profile updated =
+    match active_profile with
+    | None -> updated
+    | Some pname ->
+        let rest = List.remove_assoc pname cfg.profiles in
+        { cfg with profiles = rest @ [ (pname, updated) ] }
+  in
+  let is_profile_name s =
+    s <> ""
+    && String.for_all
+         (fun c ->
+           (c >= 'a' && c <= 'z')
+           || (c >= '0' && c <= '9')
+           || c = '_' || c = '-')
+         s
+  in
+  let rec loop (cfg : t) active_profile pos =
     let i = skip_ws_and_comments s len pos in
     if i >= len then Ok cfg
     else if s.[i] = '[' then (
@@ -288,13 +329,30 @@ let parse_toml content : (t, string) result =
       if !j >= len || s.[!j] <> ']' then Error "Unterminated section header"
       else
         let sec = String.lowercase_ascii (String.trim (String.sub s (i + 1) (!j - i - 1))) in
-        match sec with
-        | "airlock" | "rules" | "custom" | "cleanroom" | "allow" | "ignore"
-        | "license" | "git" | "sdk" -> (
+        let next_profile_res =
+          match sec with
+          | "airlock" | "rules" | "custom" | "cleanroom" | "allow" | "ignore"
+          | "license" | "git" | "sdk" ->
+              Ok None
+          | _ when starts_with ~prefix:"profiles." sec ->
+              let pname =
+                String.trim (String.sub sec 9 (String.length sec - 9))
+              in
+              if not (is_profile_name pname) then
+                Error (Printf.sprintf "Invalid profile name '[%s]'" sec)
+              else if policy_of_string pname <> None then
+                Error
+                  (Printf.sprintf
+                     "Profile name '%s' conflicts with built-in policy" pname)
+              else Ok (Some pname)
+          | _ -> Error (Printf.sprintf "Unknown config section '[%s]'" sec)
+        in
+        match next_profile_res with
+        | Error e -> Error e
+        | Ok np -> (
             match check_eol s len (!j + 1) with
             | Error e -> Error e
-            | Ok next_pos -> loop cfg next_pos)
-        | _ -> Error (Printf.sprintf "Unknown config section '[%s]'" sec))
+            | Ok next_pos -> loop cfg np next_pos))
     else
       let kstart = i in
       let j = ref i in
@@ -313,6 +371,7 @@ let parse_toml content : (t, string) result =
           if vpos >= len then
             Error (Printf.sprintf "Missing value for key '%s'" key)
           else
+            let cur = get_target cfg active_profile in
             match key with
             | "policy" -> (
                 match parse_string s len vpos with
@@ -328,14 +387,24 @@ let parse_toml content : (t, string) result =
                     | Some p -> (
                         match check_eol s len after with
                         | Error e -> Error e
-                        | Ok next_pos -> loop { cfg with policy = Some p } next_pos)))
+                        | Ok next_pos ->
+                            let cfg' =
+                              set_target cfg active_profile
+                                { cur with policy = Some p }
+                            in
+                            loop cfg' active_profile next_pos)))
             | "strict" -> (
                 match parse_bool s len vpos with
                 | Error e -> Error e
                 | Ok (b, after) -> (
                     match check_eol s len after with
                     | Error e -> Error e
-                    | Ok next_pos -> loop { cfg with strict = Some b } next_pos))
+                    | Ok next_pos ->
+                        let cfg' =
+                          set_target cfg active_profile
+                            { cur with strict = Some b }
+                        in
+                        loop cfg' active_profile next_pos))
             | _ -> (
                 if s.[vpos] <> '[' then
                   Error (Printf.sprintf "Unknown or non-array config key '%s'" key)
@@ -343,14 +412,16 @@ let parse_toml content : (t, string) result =
                   match parse_string_array s len vpos with
                   | Error e -> Error e
                   | Ok (vals, after) -> (
-                      match apply_string_list_key cfg key vals with
+                      match apply_string_list_key cur key vals with
                       | Error e -> Error e
-                      | Ok cfg' -> (
+                      | Ok cur' -> (
                           match check_eol s len after with
                           | Error e -> Error e
-                          | Ok next_pos -> loop cfg' next_pos)))
+                          | Ok next_pos ->
+                              let cfg' = set_target cfg active_profile cur' in
+                              loop cfg' active_profile next_pos)))
   in
-  loop default 0
+  loop default None 0
 
 let load_file path : (t, string) result =
   if not (Sys.file_exists path) then

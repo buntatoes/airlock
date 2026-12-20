@@ -2,6 +2,23 @@
 
 All notable changes to `airlock` are documented in this file.
 
+## [1.0.0] - 2026-12-20
+
+### Added
+- Named custom policy profiles (`[profiles.<name>]`) in TOML configuration, selectable with `--policy <name>` without modifying built-in policies.
+- `0BSD` and `CC0-1.0` OSI-permissive license detection and matching for text licenses and README badges.
+- Local SVG license badge parsing for `license-<slug>.svg` badge paths.
+- Notice file coverage (`NOTICE`, `NOTICE.txt`, `NOTICE.md`, `THIRD_PARTY_NOTICES`, `THIRD_PARTY_NOTICES.txt`, `THIRD_PARTY_NOTICES.md`) under `LIC-PERM-001`, plus two-line wrap detection across both word boundaries and mid-word splits.
+- Release artifact inspection for `.tar.zst` / `.tzst` (via `tar --zstd`) and `.whl` zip archives.
+- Pre-extraction symlink and hardlink escape checks on tar archives using `tar -tv`, rejecting links that point outside the archive root with `ART-001`.
+- SHA-256 checksum manifest verification (`SHA256SUMS*.txt`, `*.sha256`), warning on CRLF line endings or non-standard spacing and failing on unsafe paths or hash mismatches against sibling files.
+- 256 MiB file read cap for direct artifact scanning to avoid unbounded memory use.
+
+### Fixed
+- Allow the Apache-2.0 LLVM Exception (`LLVM Exceptions to the Apache 2.0 License` blocks and `Apache-2.0 WITH LLVM-exception` SPDX lines) to reference `GPLv2`/`GPL-2` under `--policy permissive` without suppressing standalone `GPLv2` references outside the exception block or other non-permissive licenses.
+- Remove a duplicate `ISC` branch in license text detection.
+- Pass the single target directory's repo root when resolving `.airlock.toml` during `airlock artifact`.
+
 ## [0.1.0] - 2026-12-18
 
 Initial public release (`MIT-CMU`).

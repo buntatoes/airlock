@@ -1,4 +1,4 @@
-let version = "0.1.0"
+let version = "1.0.0"
 
 type policy =
   | Global
@@ -69,6 +69,8 @@ type license_id =
   | Isc
   | Zlib
   | Unlicense
+  | Zero_bsd
+  | Cc0_1_0
   | Bsl_1_0
   | Osl_2_1
   | PolyForm_Strict_1_0_0
@@ -151,6 +153,8 @@ let string_of_license_id = function
   | Isc -> "ISC"
   | Zlib -> "Zlib"
   | Unlicense -> "Unlicense"
+  | Zero_bsd -> "0BSD"
+  | Cc0_1_0 -> "CC0-1.0"
   | Bsl_1_0 -> "BSL-1.0"
   | Osl_2_1 -> "OSL-2.1"
   | PolyForm_Strict_1_0_0 -> "PolyForm-Strict-1.0.0"
@@ -175,6 +179,8 @@ let is_osi_permissive = function
   | Isc
   | Zlib
   | Unlicense
+  | Zero_bsd
+  | Cc0_1_0
   | Bsl_1_0 -> true
   | Osl_2_1
   | PolyForm_Strict_1_0_0

@@ -2107,6 +2107,9 @@ let scan_custom_terms ~config ~file ?line ?member ~binary_mode text =
 let is_license_or_manifest_file ?(config = Config.default) path =
   let base = String.lowercase_ascii (Platform.posix_basename path) in
   base = "license" || base = "license.md" || base = "license.txt"
+  || base = "notice" || base = "notice.txt" || base = "notice.md"
+  || base = "third_party_notices" || base = "third_party_notices.txt"
+  || base = "third_party_notices.md"
   || base = "copying"
   || base = "cargo.toml" || base = "package.json" || base = "pyproject.toml"
   || base = "build.zig" || base = "build.zig.zon" || base = "makefile"
@@ -2123,7 +2126,21 @@ let has_word_boundary hay idx len =
   let right_ok = idx + len >= hlen || not (is_alnum hay.[idx + len]) in
   left_ok && right_ok
 
-let scan_permissive_policy ~file ?line ?member text =
+let is_llvm_exception_header lower =
+  contains_sub ~needle:"llvm exceptions to the apache 2.0 license" lower
+  || contains_sub ~needle:"llvm exception to the apache" lower
+
+let is_llvm_exception_divider s =
+  let t = String.trim s in
+  String.length t >= 4
+  && (String.for_all (fun c -> c = '=') t
+     || String.for_all (fun c -> c = '-') t)
+
+let is_gpl2_exception_marker msg =
+  contains_sub ~needle:"GPLv2" msg || contains_sub ~needle:"GPL-2" msg
+
+let scan_permissive_policy ?(allow_gpl2_exception = false) ?span_range ~file
+    ?line ?member text =
   let lower = String.lowercase_ascii text in
   let markers =
     [
@@ -2149,15 +2166,22 @@ let scan_permissive_policy ~file ?line ?member text =
   let acc = ref [] in
   List.iter
     (fun (needle, message) ->
-      match index_sub ~needle lower with
-      | None -> ()
-      | Some idx ->
-          if has_word_boundary lower idx (String.length needle) then
-            acc :=
-              make_finding ~rule_id:"LIC-PERM-001" ~severity:Sev_error
-                ~category:License ~message ~file ?line ~column:(idx + 1) ?member
-                ~snippet:"[non-permissive license reference]" ()
-              :: !acc)
+      if not (allow_gpl2_exception && is_gpl2_exception_marker message) then
+        match index_sub ~needle lower with
+        | None -> ()
+        | Some idx ->
+            let nlen = String.length needle in
+            let spans_seam =
+              match span_range with
+              | None -> true
+              | Some (lo, hi) -> idx < lo && idx + nlen > hi
+            in
+            if spans_seam && has_word_boundary lower idx nlen then
+              acc :=
+                make_finding ~rule_id:"LIC-PERM-001" ~severity:Sev_error
+                  ~category:License ~message ~file ?line ~column:(idx + 1)
+                  ?member ~snippet:"[non-permissive license reference]" ()
+                :: !acc)
     markers;
   List.rev !acc
 
@@ -2190,8 +2214,8 @@ let filter_findings ~config ~policy ~ignores ~rel_path ~line_text findings =
       && not (Policy.has_inline_ignore ~rule_id:f.rule_id ~line:line_text))
     findings
 
-let scan_line ?(config = Config.default) ~policy ~ignores ~rel_path
-    ~display_path ~line_no ?member line =
+let scan_line_ex ?(config = Config.default) ?(allow_gpl2_exception = false)
+    ~policy ~ignores ~rel_path ~display_path ~line_no ?member line =
   let line = Platform.strip_cr line in
   if line = "" then []
   else
@@ -2219,7 +2243,13 @@ let scan_line ?(config = Config.default) ~policy ~ignores ~rel_path
         Policy.is_rule_enabled_for_policy ~config policy "LIC-PERM-001"
         && (is_license_or_manifest_file ~config rel_path
            || contains_sub_ci ~needle:"license" line)
-      then scan_permissive_policy ~file:display_path ~line:line_no ?member line
+      then
+        let spdx_exc =
+          contains_sub_ci ~needle:"apache-2.0 with llvm-exception" line
+        in
+        scan_permissive_policy
+          ~allow_gpl2_exception:(allow_gpl2_exception || spdx_exc)
+          ~file:display_path ~line:line_no ?member line
       else []
     in
     let cleanroom =
@@ -2234,19 +2264,80 @@ let scan_line ?(config = Config.default) ~policy ~ignores ~rel_path
     filter_findings ~config ~policy ~ignores ~rel_path ~line_text:line
       (base @ perm @ cleanroom)
 
+let scan_line ?(config = Config.default) ~policy ~ignores ~rel_path
+    ~display_path ~line_no ?member line =
+  scan_line_ex ~config ~allow_gpl2_exception:false ~policy ~ignores ~rel_path
+    ~display_path ~line_no ?member line
+
 let scan_text ?(config = Config.default) ~policy ~ignores ~rel_path
     ~display_path ?member content =
   let lines = Platform.split_lines (Platform.strip_utf8_bom content) in
-  let rec go line_no acc = function
-    | [] -> List.rev acc
-    | line :: rest ->
-        let found =
-          scan_line ~config ~policy ~ignores ~rel_path ~display_path ~line_no
-            ?member line
-        in
-        go (line_no + 1) (List.rev_append found acc) rest
+  let check_perm_wrap =
+    Policy.is_rule_enabled_for_policy ~config policy "LIC-PERM-001"
+    && is_license_or_manifest_file ~config rel_path
   in
-  go 1 [] lines
+  let rec go line_no llvm_exc_rem prev_line prev_exc acc = function
+    | [] -> List.rev acc
+    | raw_line :: rest ->
+        let line = Platform.strip_cr raw_line in
+        let lower = String.lowercase_ascii line in
+        let next_exc_start =
+          if is_llvm_exception_header lower then 25
+          else if llvm_exc_rem > 0 && is_llvm_exception_divider line then 0
+          else llvm_exc_rem
+        in
+        let in_exc = next_exc_start > 0 in
+        let found =
+          scan_line_ex ~config ~allow_gpl2_exception:in_exc ~policy ~ignores
+            ~rel_path ~display_path ~line_no ?member line
+        in
+        let wrap_found =
+          if
+            check_perm_wrap && prev_line <> "" && line <> ""
+            && (not (is_llvm_exception_divider prev_line))
+            && not (is_llvm_exception_divider line)
+          then
+            let prev_len = String.length prev_line in
+            let w_exc = in_exc && prev_exc in
+            let joined_space = prev_line ^ " " ^ line in
+            let space_hits =
+              scan_permissive_policy ~allow_gpl2_exception:w_exc
+                ~span_range:(prev_len, prev_len + 1)
+                ~file:display_path ~line:(line_no - 1) ?member joined_space
+              |> filter_findings ~config ~policy ~ignores ~rel_path
+                   ~line_text:joined_space
+            in
+            let prev_end = prev_line.[prev_len - 1] in
+            let line_start = line.[0] in
+            let tight_hits =
+              if
+                prev_end = ' ' || prev_end = '\t' || line_start = ' '
+                || line_start = '\t'
+              then []
+              else
+                let joined_tight = prev_line ^ line in
+                scan_permissive_policy ~allow_gpl2_exception:w_exc
+                  ~span_range:(prev_len, prev_len)
+                  ~file:display_path ~line:(line_no - 1) ?member joined_tight
+                |> filter_findings ~config ~policy ~ignores ~rel_path
+                     ~line_text:joined_tight
+                |> List.filter (fun f ->
+                       not
+                         (List.exists
+                            (fun g -> g.message = f.message)
+                            space_hits))
+            in
+            space_hits @ tight_hits
+          else []
+        in
+        let next_rem =
+          if next_exc_start > 0 then next_exc_start - 1 else 0
+        in
+        go (line_no + 1) next_rem line in_exc
+          (List.rev_append (found @ wrap_found) acc)
+          rest
+  in
+  go 1 0 "" false [] lines
 
 let scan_binary_string ?(config = Config.default) ~policy ~ignores ~rel_path
     ~display_path ~member text =

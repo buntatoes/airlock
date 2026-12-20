@@ -6,6 +6,7 @@ type artifact_kind =
   | MachO of string
   | Archive_tar_gz
   | Archive_tar_xz
+  | Archive_tar_zst
   | Archive_tar
   | Archive_zip
   | Other_binary
@@ -17,6 +18,20 @@ type scan_outcome = {
   binaries_scanned : int;
   archives_scanned : int;
 }
+
+let max_artifact_file_bytes = 256 * 1024 * 1024
+
+let read_file_bytes_limited ~max_bytes path : (bytes, int) result =
+  let ic = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr ic)
+    (fun () ->
+      let len = in_channel_length ic in
+      if len > max_bytes then Error len
+      else
+        let buf = Bytes.create len in
+        really_input ic buf 0 len;
+        Ok buf)
 
 let read_file_bytes path =
   let ic = open_in_bin path in
@@ -59,8 +74,13 @@ let detect_kind ~path (b : bytes) : artifact_kind =
     ends_with ~suffix:".tar.xz" lower
     || ends_with ~suffix:".txz" lower
   then Archive_tar_xz
+  else if
+    ends_with ~suffix:".tar.zst" lower
+    || ends_with ~suffix:".tzst" lower
+  then Archive_tar_zst
   else if ends_with ~suffix:".tar" lower then Archive_tar
-  else if ends_with ~suffix:".zip" lower then Archive_zip
+  else if ends_with ~suffix:".zip" lower || ends_with ~suffix:".whl" lower then
+    Archive_zip
   else if len >= 5 && has_magic b 0 "\x7fELF" then
     let cls =
       match Char.code (Bytes.get b 4) with
@@ -172,6 +192,7 @@ let kind_label = function
   | MachO s -> s
   | Archive_tar_gz -> "tar.gz"
   | Archive_tar_xz -> "tar.xz"
+  | Archive_tar_zst -> "tar.zst"
   | Archive_tar -> "tar"
   | Archive_zip -> "zip"
   | Other_binary -> "BIN"
@@ -230,6 +251,195 @@ let is_unsafe_member_path entry =
     starts_with ~prefix:"/" norm
     || (String.length norm >= 2 && norm.[1] = ':')
     || List.mem ".." (String.split_on_char '/' norm)
+
+let link_target_escapes_root ~entry_path ~target =
+  let t = String.trim target in
+  if t = "" then false
+  else if String.contains t '\x00' then true
+  else
+    let nt = Platform.to_posix_path t in
+    if starts_with ~prefix:"/" nt || (String.length nt >= 2 && nt.[1] = ':')
+    then true
+    else
+      let parent_segs =
+        let ne = Platform.to_posix_path (String.trim entry_path) in
+        match List.rev (String.split_on_char '/' ne) with
+        | [] | [ _ ] -> []
+        | _ :: rev_dir ->
+            List.rev (List.filter (fun s -> s <> "" && s <> ".") rev_dir)
+      in
+      let rec resolve depth segs =
+        match segs with
+        | [] -> false
+        | "" :: rest | "." :: rest -> resolve depth rest
+        | ".." :: rest ->
+            if depth <= 0 then true else resolve (depth - 1) rest
+        | _ :: rest -> resolve (depth + 1) rest
+      in
+      resolve (List.length parent_segs) (String.split_on_char '/' nt)
+
+let parse_tar_verbose_links out =
+  Platform.split_lines out
+  |> List.filter_map (fun line ->
+         let l = String.trim line in
+         if l = "" then None
+         else
+           let kind_ch = l.[0] in
+           if kind_ch = 'l' then
+             match index_sub ~needle:" -> " l with
+             | None -> None
+             | Some idx ->
+                 let left = String.sub l 0 idx in
+                 let target =
+                   String.sub l (idx + 4) (String.length l - idx - 4)
+                 in
+                 let path =
+                   match List.rev (String.split_on_char ' ' left) with
+                   | p :: _ -> p
+                   | [] -> ""
+                 in
+                 Some (path, target)
+           else if kind_ch = 'h' then
+             match index_sub ~needle:" link to " l with
+             | None -> None
+             | Some idx ->
+                 let left = String.sub l 0 idx in
+                 let target =
+                   String.sub l (idx + 9) (String.length l - idx - 9)
+                 in
+                 let path =
+                   match List.rev (String.split_on_char ' ' left) with
+                   | p :: _ -> p
+                   | [] -> ""
+                 in
+                 Some (path, target)
+           else None)
+
+let is_checksum_file path =
+  let base = String.lowercase_ascii (Platform.posix_basename path) in
+  (starts_with ~prefix:"sha256sums" base && ends_with ~suffix:".txt" base)
+  || ends_with ~suffix:".sha256" base
+
+let is_hex_64 s =
+  String.length s = 64
+  && String.for_all
+       (fun c ->
+         (c >= '0' && c <= '9')
+         || (c >= 'a' && c <= 'f')
+         || (c >= 'A' && c <= 'F'))
+       s
+
+let compute_file_sha256 path : string option =
+  let parse_first_token out =
+    match String.split_on_char ' ' (String.trim out) with
+    | tok :: _ when is_hex_64 tok -> Some (String.lowercase_ascii tok)
+    | _ -> None
+  in
+  let try_sha256sum () =
+    match Platform.find_in_path "sha256sum" with
+    | None -> None
+    | Some bin -> (
+        match Platform.run_cmd bin [| bin; path |] with
+        | Ok (0, out, _) -> parse_first_token out
+        | _ -> None)
+  in
+  let try_shasum () =
+    match Platform.find_in_path "shasum" with
+    | None -> None
+    | Some bin -> (
+        match Platform.run_cmd bin [| bin; "-a"; "256"; path |] with
+        | Ok (0, out, _) -> parse_first_token out
+        | _ -> None)
+  in
+  let try_python () =
+    match Platform.find_in_path "python3" with
+    | None -> None
+    | Some py -> (
+        let code =
+          "import hashlib,sys; h=hashlib.sha256();\n\
+           f=open(sys.argv[1],'rb')\n\
+           [h.update(c) for c in iter(lambda:f.read(65536),b'')]\n\
+           f.close(); print(h.hexdigest())"
+        in
+        match Platform.run_cmd py [| py; "-c"; code; path |] with
+        | Ok (0, out, _) -> parse_first_token out
+        | _ -> None)
+  in
+  match try_sha256sum () with
+  | Some _ as r -> r
+  | None -> (
+      match try_shasum () with
+      | Some _ as r -> r
+      | None -> try_python ())
+
+let verify_checksum_content ~display_path ~file_path ~content : finding list =
+  let raw_lines = String.split_on_char '\n' (Platform.strip_utf8_bom content) in
+  let dir = Filename.dirname file_path in
+  let acc = ref [] in
+  let mk ~severity ~line ~msg ?snippet () =
+    {
+      rule_id = "ART-001";
+      severity;
+      category = BinaryLeak;
+      message = msg;
+      location =
+        { file = display_path; line = Some line; column = None; member = None };
+      snippet;
+    }
+  in
+  let rec go line_no = function
+    | [] -> List.rev !acc
+    | raw :: rest ->
+        if String.contains raw '\r' then
+          acc :=
+            mk ~severity:Sev_warning ~line:line_no
+              ~msg:
+                "Checksum file uses CRLF line endings; normalize to LF for \
+                 sha256sum -c"
+              ()
+            :: !acc;
+        let line = Platform.strip_cr raw in
+        let trimmed = String.trim line in
+        if trimmed <> "" && trimmed.[0] <> '#' then (
+          if
+            String.length line > 66
+            && is_hex_64 (String.sub line 0 64)
+            && line.[64] = ' '
+            && (line.[65] = ' ' || line.[65] = '*')
+          then (
+            let expected = String.lowercase_ascii (String.sub line 0 64) in
+            let fname = String.sub line 66 (String.length line - 66) in
+            if is_unsafe_member_path fname then
+              acc :=
+                mk ~severity:Sev_error ~line:line_no
+                  ~msg:"Checksum entry contains unsafe relative or absolute path"
+                  ~snippet:fname ()
+                :: !acc
+            else
+              let target = Filename.concat dir fname in
+              if Sys.file_exists target && not (Sys.is_directory target) then
+                match compute_file_sha256 target with
+                | Some actual when actual <> expected ->
+                    acc :=
+                      mk ~severity:Sev_error ~line:line_no
+                        ~msg:
+                          (Printf.sprintf
+                             "SHA-256 mismatch for %s (expected %s, got %s)"
+                             fname expected actual)
+                        ~snippet:fname ()
+                      :: !acc
+                | _ -> ())
+          else
+            acc :=
+              mk ~severity:Sev_warning ~line:line_no
+                ~msg:
+                  "Checksum line is not in standard '<64-hex>  <filename>' \
+                   format"
+                ~snippet:trimmed ()
+              :: !acc);
+        go (line_no + 1) rest
+  in
+  go 1 raw_lines
 
 let parse_entry_lines out =
   Platform.split_lines out
@@ -311,6 +521,27 @@ let list_tar_entries ~flag archive_path =
         | Ok (code, _, err) ->
             Error
               (Printf.sprintf "tar list failed (exit %d): %s" code
+                 (String.trim err))
+        | Error e -> Error e)
+      tars
+  in
+  try_providers providers ~none_msg:"tar executable not found in PATH"
+
+let list_tar_links ~flag archive_path =
+  let tars = find_tar_candidates () in
+  let providers =
+    List.map
+      (fun tar () ->
+        let argv =
+          match flag with
+          | Some f -> [| tar; "-tv"; f; "-f"; archive_path |]
+          | None -> [| tar; "-tv"; "-f"; archive_path |]
+        in
+        match Platform.run_cmd tar argv with
+        | Ok (0, out, _) -> Ok (parse_tar_verbose_links out)
+        | Ok (code, _, err) ->
+            Error
+              (Printf.sprintf "tar verbose list failed (exit %d): %s" code
                  (String.trim err))
         | Error e -> Error e)
       tars
@@ -509,20 +740,53 @@ let walk_dir_files root =
 
 let rec scan_file_internal ~config ~depth ~policy ~ignores ~rel_path
     ~display_path ?member_prefix file_path : scan_outcome =
-  let b =
-    try read_file_bytes file_path with Sys_error _ -> Bytes.empty
-  in
+  match
+    try read_file_bytes_limited ~max_bytes:max_artifact_file_bytes file_path
+    with Sys_error _ -> Ok Bytes.empty
+  with
+  | Error actual_size ->
+      let f =
+        {
+          rule_id = "ART-001";
+          severity = Sev_warning;
+          category = BinaryLeak;
+          message =
+            Printf.sprintf
+              "File exceeds %d-byte scan limit (%d bytes); skipped"
+              max_artifact_file_bytes actual_size;
+          location =
+            {
+              file = display_path;
+              line = None;
+              column = None;
+              member = member_prefix;
+            };
+          snippet = None;
+        }
+      in
+      {
+        findings = [ f ];
+        bytes_scanned = 0;
+        binaries_scanned = 0;
+        archives_scanned = 0;
+      }
+  | Ok b ->
   let size = Bytes.length b in
   let kind = detect_kind ~path:file_path b in
   match kind with
   | Text_file ->
       let content = Bytes.to_string b in
-      let findings =
+      let text_fs =
         Rules.scan_text ~config ~policy ~ignores ~rel_path ~display_path
           ?member:member_prefix content
       in
+      let csum_fs =
+        if is_checksum_file file_path then
+          verify_checksum_content ~display_path ~file_path ~content
+        else []
+      in
       {
-        findings;
+        findings = text_fs @ csum_fs;
         bytes_scanned = size;
         binaries_scanned = 0;
         archives_scanned = 0;
@@ -538,7 +802,8 @@ let rec scan_file_internal ~config ~depth ~policy ~ignores ~rel_path
         binaries_scanned = 1;
         archives_scanned = 0;
       }
-  | Archive_tar_gz | Archive_tar_xz | Archive_tar | Archive_zip ->
+  | Archive_tar_gz | Archive_tar_xz | Archive_tar_zst | Archive_tar | Archive_zip
+    ->
       if depth >= 3 then
         {
           findings = [];
@@ -552,20 +817,27 @@ let rec scan_file_internal ~config ~depth ~policy ~ignores ~rel_path
 
 and scan_archive ~config ~depth ~policy ~ignores ~rel_path ~display_path
     ?member_prefix ~kind ~archive_size archive_path : scan_outcome =
-  let entries_res, extract_fn =
+  let entries_res, links_res, extract_fn =
     match kind with
     | Archive_tar_gz ->
         ( list_tar_entries ~flag:(Some "-z") archive_path,
+          list_tar_links ~flag:(Some "-z") archive_path,
           extract_tar ~flag:(Some "-z") archive_path )
     | Archive_tar_xz ->
         ( list_tar_entries ~flag:(Some "-J") archive_path,
+          list_tar_links ~flag:(Some "-J") archive_path,
           extract_tar ~flag:(Some "-J") archive_path )
+    | Archive_tar_zst ->
+        ( list_tar_entries ~flag:(Some "--zstd") archive_path,
+          list_tar_links ~flag:(Some "--zstd") archive_path,
+          extract_tar ~flag:(Some "--zstd") archive_path )
     | Archive_tar ->
         ( list_tar_entries ~flag:None archive_path,
+          list_tar_links ~flag:None archive_path,
           extract_tar ~flag:None archive_path )
     | Archive_zip ->
-        (list_zip_entries archive_path, extract_zip archive_path)
-    | _ -> (Error "not an archive", fun _ -> Error "not an archive")
+        (list_zip_entries archive_path, Ok [], extract_zip archive_path)
+    | _ -> (Error "not an archive", Ok [], fun _ -> Error "not an archive")
   in
   match entries_res with
   | Error msg ->
@@ -593,8 +865,17 @@ and scan_archive ~config ~depth ~policy ~ignores ~rel_path ~display_path
       }
   | Ok entries ->
       let unsafe = List.filter is_unsafe_member_path entries in
-      if unsafe <> [] then
-        let findings =
+      let bad_links =
+        match links_res with
+        | Ok links ->
+            List.filter
+              (fun (entry_path, target) ->
+                link_target_escapes_root ~entry_path ~target)
+              links
+        | Error _ -> []
+      in
+      if unsafe <> [] || bad_links <> [] then
+        let entry_fs =
           List.map
             (fun u ->
               {
@@ -614,8 +895,28 @@ and scan_archive ~config ~depth ~policy ~ignores ~rel_path ~display_path
               })
             unsafe
         in
+        let link_fs =
+          List.map
+            (fun (ep, tgt) ->
+              {
+                rule_id = "ART-001";
+                severity = Sev_error;
+                category = BinaryLeak;
+                message =
+                  "Archive link target escapes extraction root directory";
+                location =
+                  {
+                    file = display_path;
+                    line = None;
+                    column = None;
+                    member = Some ep;
+                  };
+                snippet = Some (ep ^ " -> " ^ tgt);
+              })
+            bad_links
+        in
         {
-          findings;
+          findings = entry_fs @ link_fs;
           bytes_scanned = archive_size;
           binaries_scanned = 0;
           archives_scanned = 1;
@@ -716,7 +1017,8 @@ let scan_bytes ?(config = Config.default) ~policy ~ignores ~rel_path
         binaries_scanned = 1;
         archives_scanned = 0;
       }
-  | Archive_tar_gz | Archive_tar_xz | Archive_tar | Archive_zip ->
+  | Archive_tar_gz | Archive_tar_xz | Archive_tar_zst | Archive_tar | Archive_zip
+    ->
       (* Write to a temp file and inspect safely *)
       let tmp = make_temp_dir () in
       Fun.protect
