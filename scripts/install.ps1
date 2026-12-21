@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT-CMU
+# SPDX-License-Identifier: MIT
 #
 # Build and install airlock on Windows (requires OCaml 5.x native compiler ocamlopt).
 #

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# SPDX-License-Identifier: MIT-CMU
+# SPDX-License-Identifier: MIT
 #
 # Build and install airlock into PREFIX/bin (default: $HOME/.local/bin).
 #

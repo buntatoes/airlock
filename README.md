@@ -1,6 +1,6 @@
 # airlock
 
-[![License: MIT-CMU](https://img.shields.io/badge/License-MIT--CMU-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Multicore pre-commit and release artifact hygiene gate written in **OCaml 5.3** with zero external dependencies.
 
