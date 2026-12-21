@@ -2185,20 +2185,20 @@ let scan_permissive_policy ?(allow_gpl2_exception = false) ?span_range ~file
     markers;
   List.rev !acc
 
-(* --- Clean-Room Policy Checks (CLEAN-001, CLEAN-002) --- *)
+(* --- Strict Header & Marker Policy Checks (CLEAN-001, CLEAN-002) --- *)
 
 let scan_cleanroom_policy ~config ~file ?line ?member ~binary_mode text =
   let cat_compat = if binary_mode then BinaryLeak else LegacyCompat in
   let cat_sdk = if binary_mode then BinaryLeak else ProprietarySdk in
   let headers =
     scan_configured_markers ~rule_id:"CLEAN-001" ~category:cat_compat
-      ~message:"Configured clean-room forbidden header or boilerplate detected"
+      ~message:"Configured forbidden header or boilerplate detected"
       ~snippet_label:"[cleanroom header marker]" ~file ?line ?member
       config.Config.cleanroom_headers text
   in
   let markers =
     scan_configured_markers ~rule_id:"CLEAN-002" ~category:cat_sdk
-      ~message:"Configured clean-room forbidden binary or runtime marker detected"
+      ~message:"Configured forbidden binary or runtime marker detected"
       ~snippet_label:"[cleanroom runtime marker]" ~file ?line ?member
       config.Config.cleanroom_markers text
   in

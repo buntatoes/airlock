@@ -10,7 +10,7 @@ Multicore pre-commit and release artifact hygiene gate written in **OCaml 5.3** 
 - **Policy profiles:**
   - `global` (default): checks local home paths, personal email addresses, phone numbers, SSNs, Luhn-valid card numbers, hardcoded private or non-documentation IPv4 addresses, MAC addresses, API tokens, JWTs, webhook secret URLs, auth headers, private key headers, credential URLs, forbidden agent configuration files, and attribution trailers.
   - `permissive`: adds strict OSI-permissive licensing checks on `LICENSE` files and project manifests (such as `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, and `Makefile`).
-  - `cleanroom`: activates configurable clean-room header and runtime marker rules (`CLEAN-001`, `CLEAN-002`) defined in `.airlock.toml` or your user config.
+  - `cleanroom`: activates configurable strict header and runtime marker rules (`CLEAN-001`, `CLEAN-002`) defined in `.airlock.toml` or your user config.
 - **Native binary and archive inspection:** Extracts ASCII and UTF-16LE wide strings directly in OCaml from ELF, PE, Mach-O, and raw binaries, and safely inspects `.tar.gz`, `.tgz`, `.tar.xz`, `.tar`, and `.zip` archives (with path-traversal checks and recursive binary scanning).
 - **License and git hygiene:** Verifies `LICENSE` SPDX classification against `README.md` Markdown and HTML badges, audits staged diffs and staged binary blobs, validates commit messages, warns on personal git author emails, and installs `pre-commit` / `commit-msg` hooks.
 - **Redacted structured output:** Emits plain text, JSON, or SARIF 2.1.0 reports without printing raw matched secrets.

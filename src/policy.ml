@@ -21,7 +21,7 @@ let policy_description = function
   | Permissive ->
       "Global checks plus strict OSI-permissive corporate licensing enforcement"
   | Cleanroom ->
-      "Global checks plus clean-room zero-proprietary-SDK and zero-legacy-compat \
+      "Global checks plus strict zero-proprietary-SDK and zero-legacy-compat \
        header enforcement"
 
 let is_skipped_dir_name name =
