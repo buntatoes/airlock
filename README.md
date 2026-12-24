@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Multicore pre-commit and release artifact hygiene gate written in **OCaml 5.3** with zero external dependencies.
+Multicore pre-commit and release artifact hygiene gate written in **OCaml 5** with zero external dependencies.
 
 ## Features
 
@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/buntatoes/airlock/main/scripts/install.ps1
 ### From Source
 
 ```sh
-# Build with system OCaml 5.3 (zero opam dependencies)
+# Build with system OCaml 5 (zero opam dependencies)
 make build
 
 # Run the built-in unit and integration test suite
